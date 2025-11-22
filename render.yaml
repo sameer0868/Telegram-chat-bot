@@ -1,0 +1,22 @@
+services:
+  - type: worker
+    name: telegram-trader-bot
+    env: python
+    
+    # यह कमांड Render ko batata hai ki dependencies install karein
+    buildCommand: pip install -r requirements.txt
+    
+    # यह कमांड bot.py ko chalaata hai
+    startCommand: python bot.py
+    
+    # Free Plan ka upyog karein
+    plan: free 
+    
+    # Environment Variables yahan set honge
+    envVars:
+      # Security ke liye BOT_TOKEN ko yahan se set karein
+      - key: BOT_TOKEN
+        sync: false 
+      # Admin IDs ko bhi secure rakhein
+      - key: ADMIN_USER_IDS
+        sync: false

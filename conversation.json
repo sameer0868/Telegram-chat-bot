@@ -1,0 +1,350 @@
+import logging
+import sqlite3
+import json
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+
+# --- कॉन्फ़िगरेशन ---
+BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN_HERE"
+# <--- यहाँ अपना Telegram User ID डालें (संख्या में) --->
+ADMIN_USER_IDS = [123456789, 987654321] 
+
+# ग्लोबल वेरिएबल (Global variable)
+MESSAGES = {} 
+
+# लॉगिंग सेट करें
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# --- डाटाबेस और फ़ाइल फंक्शन्स ---
+
+def load_messages():
+    """Load messages from conversation.json file."""
+    global MESSAGES
+    try:
+        with open('conversation.json', 'r', encoding='utf-8') as f:
+            MESSAGES = json.load(f)
+        logger.info("Messages loaded successfully from conversation.json")
+    except FileNotFoundError:
+        logger.error("Error: conversation.json not found. Using default messages.")
+        # Default messages अगर फ़ाइल नहीं मिली
+        MESSAGES = {
+            "welcome_message": "👋 WELCOME To ORDER SECTION 🌱",
+            "deposit_text": "**➕ Deposit Funds**\n\n1. QR Code Scan करें।\n2. पेमेंट के बाद, कृपया हमें **सटीक राशि** भेजें।\n3. अप्रूव होने पर राशि आपके खाते में जुड़ जाएगी।",
+            "deposit_prompt": "कृपया वह **राशि (Amount)** भेजें जो आपने अभी-अभी जमा की है:",
+            "instagram_menu_text": "⚡ **Welcome to Instagram Services** ⚡\n\nअपनी ज़रूरत की सर्विस चुनें:",
+            "admin_access_denied": "❌ Access Denied."
+        }
+    except json.JSONDecodeError:
+        logger.error("Error: Failed to decode conversation.json. Check JSON format.")
+        
+def init_db():
+    """Initialize SQLite database and create tables if they don't exist."""
+    conn = sqlite3.connect('trader_bot.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            balance REAL DEFAULT 0.0,
+            username TEXT
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            amount REAL,
+            status TEXT DEFAULT 'Pending',
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+def add_user_if_not_exists(user_id, username):
+    """Adds a user to the database if they don't exist."""
+    conn = sqlite3.connect('trader_bot.db')
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)", (user_id, username))
+    conn.commit()
+    conn.close()
+
+# --- कीबोर्ड (बटन) परिभाषाएँ ---
+
+def get_main_menu_keyboard():
+    keyboard = [
+        [
+            InlineKeyboardButton("❤️ ACCOUNT", callback_data='account_menu'),
+            InlineKeyboardButton("💖 ORDER NOW", callback_data='order_now')
+        ],
+        [
+            InlineKeyboardButton("✨ DIWALI OFFER ✨", callback_data='offer_info')
+        ],
+        [
+            InlineKeyboardButton("IG FOLLOW ⚡", callback_data='ig_follow_menu'),
+            InlineKeyboardButton("INSTAGRAM 🔥", callback_data='instagram_menu')
+        ],
+        # ... बाकी मुख्य मेनू बटन यहाँ जोड़ें ...
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def get_account_menu_keyboard():
+    keyboard = [
+        [
+            InlineKeyboardButton("💰 Balance", callback_data='show_balance'),
+            InlineKeyboardButton("➕ Deposit (Add Funds)", callback_data='start_deposit')
+        ],
+        [
+            InlineKeyboardButton("Track Order", callback_data='track_order'),
+            InlineKeyboardButton("BACK ⬅️", callback_data='main_menu')
+        ]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def get_instagram_services_keyboard():
+    keyboard = [
+        [
+            InlineKeyboardButton("Reels Views 🚀", callback_data='reels_views'),
+            InlineKeyboardButton("IG ~ LIKE ❤️", callback_data='ig_like')
+        ],
+        [
+            InlineKeyboardButton("REPOST 🍀", callback_data='repost'),
+            InlineKeyboardButton("SHARE 🛸", callback_data='share')
+        ],
+        [
+            InlineKeyboardButton("COMMENT 💌", callback_data='comment'),
+            InlineKeyboardButton("BACK ⬅️", callback_data='main_menu') 
+        ]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def get_ig_follow_keyboard():
+    keyboard = [
+        [
+            InlineKeyboardButton("FOLLOW NEW 💖", callback_data='follow_new'),
+            InlineKeyboardButton("NON DROP 🍀", callback_data='non_drop')
+        ],
+        [
+            InlineKeyboardButton("FOLLOWERS 🇮🇳", callback_data='followers_in'),
+            InlineKeyboardButton("BACK ⬅️", callback_data='instagram_menu') 
+        ]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+# --- कमांड हैंडलर ---
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles the /start command."""
+    user = update.message.from_user
+    add_user_if_not_exists(user.id, user.username)
+
+    # MESSAGES ग्लोबल वेरिएबल का उपयोग करके वेलकम मैसेज भेजें
+    await update.message.reply_text(
+        MESSAGES.get('welcome_message', "Welcome!"),
+        reply_markup=get_main_menu_keyboard(),
+        parse_mode='Markdown'
+    )
+
+# --- डिपॉजिट और एडमिन फंक्शन्स (पिछले कोड से) ---
+
+async def notify_admin(context, user_id, amount, transaction_id):
+    """Notifies admins about a new pending deposit."""
+    user = await context.bot.get_chat(user_id)
+    username = f"@{user.username}" if user.username else f"ID: {user_id}"
+    
+    message = f"🚨 **NEW DEPOSIT REQUEST** 🚨\n" \
+              f"User: {username}\n" \
+              f"Amount: **₹{amount:.2f}**\n" \
+              f"Txn ID: **#{transaction_id}**"
+              
+    keyboard = [
+        [InlineKeyboardButton("✅ Approve", callback_data=f'approve_{transaction_id}_{user_id}_{amount}'),
+         InlineKeyboardButton("❌ Reject", callback_data=f'reject_{transaction_id}')]
+    ]
+    
+    for admin_id in ADMIN_USER_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id, 
+                text=message, 
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode='Markdown'
+            )
+        except Exception as e:
+            logger.error(f"Could not send message to admin {admin_id}: {e}")
+
+async def handle_deposit_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles user input after they click Deposit and are asked for the amount."""
+    user_id = update.message.from_user.id
+    if context.user_data.get('waiting_for_deposit_amount'):
+        try:
+            amount = float(update.message.text.strip())
+            if amount <= 0:
+                raise ValueError
+            
+            conn = sqlite3.connect('trader_bot.db')
+            cursor = conn.cursor()
+            cursor.execute("INSERT INTO transactions (user_id, amount) VALUES (?, ?)", (user_id, amount))
+            transaction_id = cursor.lastrowid
+            conn.commit()
+            conn.close()
+
+            await update.message.reply_text(
+                f"✅ **Deposit Request Placed!**\n"
+                f"Amount: ₹{amount:.2f}\n"
+                f"Transaction ID: #{transaction_id}\n\n"
+                "एडमिन जल्द ही आपके पेमेंट को चेक करेंगे। धन्यवाद!"
+            )
+            
+            await notify_admin(context, user_id, amount, transaction_id)
+            context.user_data['waiting_for_deposit_amount'] = False
+
+        except ValueError:
+            await update.message.reply_text(MESSAGES.get('error_messages', {}).get('invalid_amount', "❌ Invalid amount. कृपया केवल संख्या (Number) में राशि भेजें।"))
+
+async def trader_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command to view pending deposits."""
+    if update.message.from_user.id not in ADMIN_USER_IDS:
+        await update.message.reply_text(MESSAGES.get('admin_access_denied', "❌ Access Denied."))
+        return
+
+    # ... (पिछले कोड से pending transactions को दिखाने का logic) ...
+    # Simplification: For now, just show the command works.
+    await update.message.reply_text("Admin panel accessed. Use /viewpending to see requests.")
+
+
+async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles admin's Approve/Reject button clicks."""
+    query = update.callback_query
+    await query.answer() 
+    
+    if query.from_user.id not in ADMIN_USER_IDS:
+        await query.edit_message_text(MESSAGES.get('admin_access_denied', "❌ You are not an Admin."))
+        return
+
+    action, txn_id_str, user_id_str, *amount_str = query.data.split('_')
+    txn_id = int(txn_id_str)
+    
+    conn = sqlite3.connect('trader_bot.db')
+    cursor = conn.cursor()
+
+    if action == 'approve':
+        user_id = int(user_id_str)
+        amount = float(amount_str[0])
+        
+        cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+        cursor.execute("UPDATE transactions SET status = 'Approved' WHERE id = ?", (txn_id,))
+        conn.commit()
+        
+        await query.edit_message_text(f"✅ Transaction #{txn_id} Approved. ₹{amount:.2f} added to User ID {user_id} balance.")
+        await context.bot.send_message(user_id, f"🎉 **Good News!**\nYour deposit of **₹{amount:.2f}** (Txn ID #{txn_id}) has been **Approved**!")
+
+    elif action == 'reject':
+        cursor.execute("UPDATE transactions SET status = 'Rejected' WHERE id = ?", (txn_id,))
+        conn.commit()
+        await query.edit_message_text(f"❌ Transaction #{txn_id} Rejected.")
+        
+    conn.close()
+
+
+# --- बटन (CallbackQuery) हैंडलर ---
+
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles all non-admin button clicks."""
+    query = update.callback_query
+    await query.answer() 
+    data = query.data
+
+    if data == 'main_menu' or data == 'order_now':
+        await query.edit_message_text(
+            text=MESSAGES.get('welcome_message', "Main Menu"),
+            reply_markup=get_main_menu_keyboard(),
+            parse_mode='Markdown'
+        )
+    elif data == 'account_menu':
+        await query.edit_message_text(
+            text="👤 **Your Account Menu**",
+            reply_markup=get_account_menu_keyboard(),
+            parse_mode='Markdown'
+        )
+    elif data == 'show_balance':
+        # (Balance दिखाने का logic)
+        conn = sqlite3.connect('trader_bot.db')
+        cursor = conn.cursor()
+        cursor.execute("SELECT balance FROM users WHERE user_id = ?", (query.from_user.id,))
+        balance = cursor.fetchone()[0]
+        conn.close()
+        
+        await query.edit_message_text(
+            text=f"💰 **Current Balance:** ₹{balance:.2f}",
+            reply_markup=get_account_menu_keyboard(),
+            parse_mode='Markdown'
+        )
+    elif data == 'start_deposit':
+        # Deposit प्रक्रिया शुरू करें: QR कोड भेजें और राशि माँगे
+        text = MESSAGES.get('deposit_text', "Deposit information is missing.")
+        try:
+            await context.bot.send_photo(
+                chat_id=query.from_user.id, 
+                photo=open('my_qr_code.jpg', 'rb'),
+                caption=text
+            )
+            context.user_data['waiting_for_deposit_amount'] = True
+            await query.message.reply_text(MESSAGES.get('deposit_prompt', "Please send the amount you deposited:"))
+        except FileNotFoundError:
+             await query.message.reply_text("❌ **ERROR:** QR code image not found. Please contact support.")
+
+    elif data == 'instagram_menu':
+        await query.edit_message_text(
+            text=MESSAGES.get('instagram_menu_text', "Instagram Services"),
+            reply_markup=get_instagram_services_keyboard(),
+            parse_mode='Markdown'
+        )
+    elif data == 'ig_follow_menu':
+        await query.edit_message_text(
+            text="🚀 **WELCOME To FOLLOWERS SERVICE** ✌️\n\nअपनी फॉलोअर सर्विस चुनें:",
+            reply_markup=get_ig_follow_keyboard(),
+            parse_mode='Markdown'
+        )
+
+    # --- यहाँ अन्य सर्विस हैंडलिंग जोड़ें (use MESSAGES['instagram_services']['reels_views']['title'] for text) ---
+    
+    elif data == 'reels_views':
+        # Example using a simple message
+        await query.edit_message_text(
+            text="IG ~ Reels Views: Send Reel Link!",
+            reply_markup=get_instagram_services_keyboard()
+        )
+    # ...
+
+# --- मुख्य फ़ंक्शन ---
+def main() -> None:
+    # 1. मैसेज और डाटाबेस शुरू करें
+    load_messages()
+    init_db() 
+    
+    # 2. बॉट एप्लीकेशन बिल्ड करें
+    application = Application.builder().token(BOT_TOKEN).build()
+
+    # 3. हैंडलर जोड़ें
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("traderadmin", trader_admin)) 
+    
+    # Admin buttons handler (Approve/Reject)
+    application.add_handler(CallbackQueryHandler(admin_callback_handler, pattern=r'^(approve|reject)_\d+.*')) 
+    
+    # General buttons handler (Menus, Deposit, Services)
+    application.add_handler(CallbackQueryHandler(button))
+    
+    # Message handler for deposit amount (handles only non-command text)
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_deposit_amount))
+
+    # 4. बॉट शुरू करें
+    logger.info("Bot Started Polling...")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == '__main__':
+    main()
+    
